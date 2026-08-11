@@ -1,6 +1,8 @@
-﻿using System.Reflection;
+﻿using System.Collections.Concurrent;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Xml.Serialization;
 using XFEExtension.NetCore.FormatExtension;
 
@@ -11,11 +13,59 @@ namespace XFEExtension.NetCore.AutoConfig;
 /// </summary>
 public abstract class XFEProfile
 {
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> ProfilePathLocks = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private static readonly Encoding ProfileFileEncoding = new UTF8Encoding(false);
+    private readonly object profileSyncRoot = new();
+    private readonly object saveStateSyncRoot = new();
+    private readonly SemaphoreSlim saveSemaphore = new(1, 1);
+    private TimeSpan autoSaveDelay = TimeSpan.FromMilliseconds(100);
+    private long requestedSaveVersion;
+    private long savedSaveVersion;
+    private bool autoSaveWorkerRunning;
+    private Exception? lastSaveException;
     private string id = Guid.NewGuid().ToString();
     /// <summary>
     /// 配置文件所在的默认目录
     /// </summary>
     public static string ProfilesDefaultPath { get; set; } = $@"{AppDomain.CurrentDomain.BaseDirectory}Profiles";
+    /// <summary>
+    /// 自动保存的合并等待时间，默认为100毫秒。等待期间发生的多次变更只会合并为一次写入。
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">设置了负数等待时间</exception>
+    [JsonIgnore]
+    [XmlIgnore]
+    public TimeSpan AutoSaveDelay
+    {
+        get
+        {
+            lock (saveStateSyncRoot)
+                return autoSaveDelay;
+        }
+        set
+        {
+            if (value < TimeSpan.Zero)
+                throw new ArgumentOutOfRangeException(nameof(value), "自动保存等待时间不能小于零");
+            lock (saveStateSyncRoot)
+                autoSaveDelay = value;
+        }
+    }
+    /// <summary>
+    /// 最近一次后台自动保存异常；最近一次成功保存后会被清空。
+    /// </summary>
+    [JsonIgnore]
+    [XmlIgnore]
+    public Exception? LastSaveException
+    {
+        get
+        {
+            lock (saveStateSyncRoot)
+                return lastSaveException;
+        }
+    }
+    /// <summary>
+    /// 当前配置实例用于协调属性访问和序列化快照的同步对象
+    /// </summary>
+    internal protected object ProfileSyncRoot => profileSyncRoot;
     /// <summary>
     /// 配置文件存储位置
     /// </summary>
@@ -130,39 +180,121 @@ public abstract class XFEProfile
     /// <returns>配置文件实例</returns>
     internal protected XFEProfile InstanceLoadProfile()
     {
-        if (File.Exists(CurrentProfilePath) && LoadOperation(this, File.ReadAllText(CurrentProfilePath), PropertyInfoDictionary, PropertySetFuncDictionary) is XFEProfile xFEProfile)
+        CancelPendingAutoSave();
+        saveSemaphore.Wait();
+        try
         {
-            xFEProfile.Initialize();
-            return xFEProfile;
+            string profilePath;
+            lock (profileSyncRoot)
+                profilePath = GetFullProfilePath(CurrentProfilePath);
+            var pathLock = GetProfilePathLock(profilePath);
+            pathLock.Wait();
+            try
+            {
+                if (!File.Exists(profilePath))
+                    return this;
+                var profileContent = File.ReadAllText(profilePath, ProfileFileEncoding);
+                lock (profileSyncRoot)
+                {
+                    if (LoadOperation(this, profileContent, PropertyInfoDictionary, PropertySetFuncDictionary) is XFEProfile xFEProfile)
+                    {
+                        xFEProfile.Initialize();
+                        return xFEProfile;
+                    }
+                }
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+            return this;
         }
-        return this;
+        finally
+        {
+            saveSemaphore.Release();
+        }
     }
     /// <summary>
-    /// 保存配置文件
+    /// 请求自动保存配置文件。短时间内的多个请求会合并为一次写入。
     /// </summary>
-    /// <returns>保存内容</returns>
-    internal protected void InstanceSaveProfile()
+    internal protected void InstanceRequestSaveProfile()
     {
-        var saveContent = SaveOperation(this, PropertyInfoDictionary, PropertyGetFuncDictionary);
-        var fileSavePath = Path.GetDirectoryName(CurrentProfilePath);
-        if (!Directory.Exists(fileSavePath) && fileSavePath is not null && fileSavePath != string.Empty)
-            Directory.CreateDirectory(fileSavePath);
-        File.WriteAllTextAsync(CurrentProfilePath, saveContent);
-        return;
+        lock (saveStateSyncRoot)
+        {
+            requestedSaveVersion++;
+            if (autoSaveWorkerRunning)
+                return;
+            autoSaveWorkerRunning = true;
+        }
+        _ = Task.Run(AutoSaveWorkerAsync);
+    }
+    /// <summary>
+    /// 立即保存配置文件，并等待数据写入完成。
+    /// </summary>
+    internal protected void InstanceSaveProfile() => InstanceSaveProfileAsync().GetAwaiter().GetResult();
+    /// <summary>
+    /// 立即异步保存配置文件，并等待数据写入完成。
+    /// </summary>
+    /// <returns>表示保存操作的任务</returns>
+    internal protected async Task InstanceSaveProfileAsync()
+    {
+        await saveSemaphore.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var snapshot = CreateSaveSnapshot();
+            await WriteProfileAtomicallyAsync(snapshot.Path, snapshot.Content).ConfigureAwait(false);
+            MarkSaveSucceeded(snapshot.Version);
+        }
+        catch (Exception exception)
+        {
+            MarkSaveFailed(exception);
+            throw;
+        }
+        finally
+        {
+            saveSemaphore.Release();
+        }
     }
     /// <summary>
     /// 删除配置文件
     /// </summary>
     internal protected void InstanceDeleteProfile()
     {
-        if (File.Exists(CurrentProfilePath))
-            File.Delete(CurrentProfilePath);
+        saveSemaphore.Wait();
+        try
+        {
+            string profilePath;
+            lock (profileSyncRoot)
+            {
+                CancelPendingAutoSave();
+                profilePath = GetFullProfilePath(CurrentProfilePath);
+            }
+            var pathLock = GetProfilePathLock(profilePath);
+            pathLock.Wait();
+            try
+            {
+                if (File.Exists(profilePath))
+                    File.Delete(profilePath);
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+        }
+        finally
+        {
+            saveSemaphore.Release();
+        }
     }
     /// <summary>
     /// 导出配置文件
     /// </summary>
     /// <returns></returns>
-    internal protected string InstanceExportProfile() => SaveOperation(this, PropertyInfoDictionary, PropertyGetFuncDictionary);
+    internal protected string InstanceExportProfile()
+    {
+        lock (profileSyncRoot)
+            return SaveOperation(this, PropertyInfoDictionary, PropertyGetFuncDictionary);
+    }
     /// <summary>
     /// 导入配置文件
     /// </summary>
@@ -170,12 +302,144 @@ public abstract class XFEProfile
     /// <returns></returns>
     internal protected XFEProfile InstanceImportProfile(string profileString)
     {
-        if (LoadOperation(this, profileString, PropertyInfoDictionary, PropertySetFuncDictionary) is XFEProfile xFEProfile)
+        CancelPendingAutoSave();
+        saveSemaphore.Wait();
+        try
         {
-            xFEProfile.Initialize();
-            return xFEProfile;
+            lock (profileSyncRoot)
+            {
+                if (LoadOperation(this, profileString, PropertyInfoDictionary, PropertySetFuncDictionary) is XFEProfile xFEProfile)
+                {
+                    xFEProfile.Initialize();
+                    return xFEProfile;
+                }
+                return this;
+            }
         }
-        return this;
+        finally
+        {
+            saveSemaphore.Release();
+        }
+    }
+    private async Task AutoSaveWorkerAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                TimeSpan delay;
+                lock (saveStateSyncRoot)
+                    delay = autoSaveDelay;
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay).ConfigureAwait(false);
+
+                await saveSemaphore.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    lock (saveStateSyncRoot)
+                    {
+                        if (savedSaveVersion >= requestedSaveVersion)
+                        {
+                            autoSaveWorkerRunning = false;
+                            return;
+                        }
+                    }
+                    var snapshot = CreateSaveSnapshot();
+                    await WriteProfileAtomicallyAsync(snapshot.Path, snapshot.Content).ConfigureAwait(false);
+                    MarkSaveSucceeded(snapshot.Version);
+                }
+                finally
+                {
+                    saveSemaphore.Release();
+                }
+
+                lock (saveStateSyncRoot)
+                {
+                    if (savedSaveVersion >= requestedSaveVersion)
+                    {
+                        autoSaveWorkerRunning = false;
+                        return;
+                    }
+                }
+            }
+        }
+        catch (Exception exception)
+        {
+            lock (saveStateSyncRoot)
+            {
+                lastSaveException = exception;
+                autoSaveWorkerRunning = false;
+            }
+        }
+    }
+
+    private (string Path, string Content, long Version) CreateSaveSnapshot()
+    {
+        lock (profileSyncRoot)
+        {
+            long version;
+            lock (saveStateSyncRoot)
+                version = requestedSaveVersion;
+            return (GetFullProfilePath(CurrentProfilePath), SaveOperation(this, PropertyInfoDictionary, PropertyGetFuncDictionary), version);
+        }
+    }
+
+    private void CancelPendingAutoSave()
+    {
+        lock (saveStateSyncRoot)
+            savedSaveVersion = requestedSaveVersion;
+    }
+
+    private void MarkSaveSucceeded(long version)
+    {
+        lock (saveStateSyncRoot)
+        {
+            savedSaveVersion = Math.Max(savedSaveVersion, version);
+            lastSaveException = null;
+        }
+    }
+
+    private void MarkSaveFailed(Exception exception)
+    {
+        lock (saveStateSyncRoot)
+            lastSaveException = exception;
+    }
+
+    private static string GetFullProfilePath(string profilePath)
+    {
+        if (string.IsNullOrWhiteSpace(profilePath))
+            throw new InvalidOperationException("配置文件路径不能为空");
+        return Path.GetFullPath(profilePath);
+    }
+
+    private static SemaphoreSlim GetProfilePathLock(string profilePath) => ProfilePathLocks.GetOrAdd(profilePath, static _ => new SemaphoreSlim(1, 1));
+
+    private static async Task WriteProfileAtomicallyAsync(string profilePath, string saveContent)
+    {
+        var pathLock = GetProfilePathLock(profilePath);
+        await pathLock.WaitAsync().ConfigureAwait(false);
+        string? tempPath = null;
+        try
+        {
+            var directoryPath = Path.GetDirectoryName(profilePath) ?? throw new InvalidOperationException("无法确定配置文件目录");
+            Directory.CreateDirectory(directoryPath);
+            tempPath = Path.Combine(directoryPath, $".{Path.GetFileName(profilePath)}.{Guid.NewGuid():N}.tmp");
+            await File.WriteAllTextAsync(tempPath, saveContent, ProfileFileEncoding).ConfigureAwait(false);
+            File.Move(tempPath, profilePath, true);
+            tempPath = null;
+        }
+        finally
+        {
+            try
+            {
+                if (tempPath is not null && File.Exists(tempPath))
+                    File.Delete(tempPath);
+            }
+            finally
+            {
+                pathLock.Release();
+            }
+        }
     }
     /// <summary>
     /// 设置配置文件加载和存储操作

@@ -1,14 +1,16 @@
-﻿using System.Collections;
+using System.Collections;
 
 namespace XFEExtension.NetCore.AutoConfig;
 
 /// <summary>
-/// 配置文件列表
+/// 支持线程安全访问和合并自动保存的配置文件列表
 /// </summary>
 /// <typeparam name="TValue">列表泛型</typeparam>
 public class ProfileList<TValue> : ICollection<TValue>, IEnumerable<TValue>, IEnumerable, IList<TValue>, IReadOnlyCollection<TValue>, IReadOnlyList<TValue>, ICollection, IList
 {
     private readonly List<TValue> _innerList;
+    private readonly object _syncRoot = new();
+    private XFEProfile? _currentProfile;
 
     /// <summary>
     /// 创建空列表
@@ -22,25 +24,75 @@ public class ProfileList<TValue> : ICollection<TValue>, IEnumerable<TValue>, IEn
     public ProfileList(List<TValue> innerList) => _innerList = innerList;
 
     ///<inheritdoc/>
-    public TValue this[int index] { get => ((IList<TValue>)_innerList)[index]; set => ((IList<TValue>)_innerList)[index] = value; }
-    object? IList.this[int index] { get => ((IList)_innerList)[index]; set => ((IList)_innerList)[index] = value; }
+    public TValue this[int index]
+    {
+        get
+        {
+            lock (_syncRoot)
+                return _innerList[index];
+        }
+        set
+        {
+            lock (_syncRoot)
+            {
+                _innerList[index] = value;
+                RequestSave();
+            }
+        }
+    }
+
+    object? IList.this[int index]
+    {
+        get
+        {
+            lock (_syncRoot)
+                return ((IList)_innerList)[index];
+        }
+        set
+        {
+            lock (_syncRoot)
+            {
+                ((IList)_innerList)[index] = value;
+                RequestSave();
+            }
+        }
+    }
 
     /// <summary>
     /// 当前配置文件实例
     /// </summary>
-    public XFEProfile? CurrentProfile { get; set; }
+    public XFEProfile? CurrentProfile
+    {
+        get
+        {
+            lock (_syncRoot)
+                return _currentProfile;
+        }
+        set
+        {
+            lock (_syncRoot)
+                _currentProfile = value;
+        }
+    }
 
     ///<inheritdoc/>
-    public int Count => ((ICollection<TValue>)_innerList).Count;
+    public int Count
+    {
+        get
+        {
+            lock (_syncRoot)
+                return _innerList.Count;
+        }
+    }
 
     ///<inheritdoc/>
     public bool IsReadOnly => ((ICollection<TValue>)_innerList).IsReadOnly;
 
     ///<inheritdoc/>
-    public bool IsSynchronized => ((ICollection)_innerList).IsSynchronized;
+    public bool IsSynchronized => true;
 
     ///<inheritdoc/>
-    public object SyncRoot => ((ICollection)_innerList).SyncRoot;
+    public object SyncRoot => _syncRoot;
 
     ///<inheritdoc/>
     public bool IsFixedSize => ((IList)_innerList).IsFixedSize;
@@ -48,95 +100,169 @@ public class ProfileList<TValue> : ICollection<TValue>, IEnumerable<TValue>, IEn
     ///<inheritdoc/>
     public void Add(TValue item)
     {
-        ((ICollection<TValue>)_innerList).Add(item);
-        CurrentProfile?.InstanceSaveProfile();
+        lock (_syncRoot)
+        {
+            _innerList.Add(item);
+            RequestSave();
+        }
     }
 
     ///<inheritdoc/>
     public int Add(object? value)
     {
-        var result = ((IList)_innerList).Add(value);
-        CurrentProfile?.InstanceSaveProfile();
-        return result;
+        lock (_syncRoot)
+        {
+            var result = ((IList)_innerList).Add(value);
+            RequestSave();
+            return result;
+        }
     }
 
     ///<inheritdoc/>
     public void AddRange(IEnumerable<TValue> collection)
     {
-        _innerList.AddRange(collection);
-        CurrentProfile?.InstanceSaveProfile();
+        var items = collection.ToArray();
+        if (items.Length == 0)
+            return;
+        lock (_syncRoot)
+        {
+            _innerList.AddRange(items);
+            RequestSave();
+        }
     }
 
     ///<inheritdoc/>
     public void AddRange(ReadOnlySpan<TValue> source)
     {
-        _innerList.AddRange(source);
-        CurrentProfile?.InstanceSaveProfile();
+        if (source.IsEmpty)
+            return;
+        lock (_syncRoot)
+        {
+            _innerList.AddRange(source);
+            RequestSave();
+        }
     }
 
     ///<inheritdoc/>
     public void Clear()
     {
-        ((ICollection<TValue>)_innerList).Clear();
-        CurrentProfile?.InstanceSaveProfile();
+        lock (_syncRoot)
+        {
+            if (_innerList.Count == 0)
+                return;
+            _innerList.Clear();
+            RequestSave();
+        }
     }
 
     ///<inheritdoc/>
-    public bool Contains(TValue item) => ((ICollection<TValue>)_innerList).Contains(item);
+    public bool Contains(TValue item)
+    {
+        lock (_syncRoot)
+            return _innerList.Contains(item);
+    }
 
     ///<inheritdoc/>
-    public bool Contains(object? value) => ((IList)_innerList).Contains(value);
+    public bool Contains(object? value)
+    {
+        lock (_syncRoot)
+            return ((IList)_innerList).Contains(value);
+    }
 
     ///<inheritdoc/>
-    public void CopyTo(TValue[] array, int arrayIndex) => ((ICollection<TValue>)_innerList).CopyTo(array, arrayIndex);
+    public void CopyTo(TValue[] array, int arrayIndex)
+    {
+        lock (_syncRoot)
+            _innerList.CopyTo(array, arrayIndex);
+    }
 
     ///<inheritdoc/>
-    public void CopyTo(Array array, int index) => ((ICollection)_innerList).CopyTo(array, index);
+    public void CopyTo(Array array, int index)
+    {
+        lock (_syncRoot)
+            ((ICollection)_innerList).CopyTo(array, index);
+    }
 
     ///<inheritdoc/>
-    public IEnumerator<TValue> GetEnumerator() => ((IEnumerable<TValue>)_innerList).GetEnumerator();
+    public IEnumerator<TValue> GetEnumerator()
+    {
+        lock (_syncRoot)
+            return ((IEnumerable<TValue>)_innerList.ToArray()).GetEnumerator();
+    }
 
     ///<inheritdoc/>
-    public int IndexOf(TValue item) => ((IList<TValue>)_innerList).IndexOf(item);
+    public int IndexOf(TValue item)
+    {
+        lock (_syncRoot)
+            return _innerList.IndexOf(item);
+    }
 
     ///<inheritdoc/>
-    public int IndexOf(object? value) => ((IList)_innerList).IndexOf(value);
+    public int IndexOf(object? value)
+    {
+        lock (_syncRoot)
+            return ((IList)_innerList).IndexOf(value);
+    }
 
     ///<inheritdoc/>
     public void Insert(int index, TValue item)
     {
-        ((IList<TValue>)_innerList).Insert(index, item);
-        CurrentProfile?.InstanceSaveProfile();
+        lock (_syncRoot)
+        {
+            _innerList.Insert(index, item);
+            RequestSave();
+        }
     }
 
     ///<inheritdoc/>
     public void Insert(int index, object? value)
     {
-        ((IList)_innerList).Insert(index, value);
-        CurrentProfile?.InstanceSaveProfile();
+        lock (_syncRoot)
+        {
+            ((IList)_innerList).Insert(index, value);
+            RequestSave();
+        }
     }
 
     ///<inheritdoc/>
     public bool Remove(TValue item)
     {
-        var result = ((ICollection<TValue>)_innerList).Remove(item);
-        CurrentProfile?.InstanceSaveProfile();
-        return result;
+        lock (_syncRoot)
+        {
+            var result = _innerList.Remove(item);
+            if (result)
+                RequestSave();
+            return result;
+        }
     }
 
     ///<inheritdoc/>
     public void Remove(object? value)
     {
-        ((IList)_innerList).Remove(value);
-        CurrentProfile?.InstanceSaveProfile();
+        lock (_syncRoot)
+        {
+            var count = _innerList.Count;
+            ((IList)_innerList).Remove(value);
+            if (_innerList.Count != count)
+                RequestSave();
+        }
     }
 
     ///<inheritdoc/>
     public void RemoveAt(int index)
     {
-        ((IList<TValue>)_innerList).RemoveAt(index);
-        CurrentProfile?.InstanceSaveProfile();
+        lock (_syncRoot)
+        {
+            _innerList.RemoveAt(index);
+            RequestSave();
+        }
     }
 
-    IEnumerator IEnumerable.GetEnumerator() => ((IEnumerable)_innerList).GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator()
+    {
+        lock (_syncRoot)
+            return _innerList.ToArray().GetEnumerator();
+    }
+
+    private void RequestSave() => _currentProfile?.InstanceRequestSaveProfile();
 }

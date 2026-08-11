@@ -48,10 +48,27 @@ class Program
 ```
 
 > **Note:** The `[AutoLoadProfile]` attribute instructs the framework to call `LoadProfile()` inside the static constructor, so the configuration is restored automatically when the program starts.
+>
+> Automatic saves are coalesced over a 100 ms window by default. A burst of assignments therefore produces one complete file write instead of one write per property. Call `SaveProfile()` when the current snapshot must be flushed immediately.
 
 ---
 
 ## Detailed Usage
+
+### Automatic Save Performance and Concurrency
+
+Generated properties, `ProfileList<T>`, and `ProfileDictionary<TKey, TValue>` are synchronized for concurrent access. Automatic save requests are handled by one writer per profile and coalesced using `AutoSaveDelay`. Files are committed through a temporary file and atomic replacement, so readers never observe a partially written configuration.
+
+The coalescing window can be customized in the profile constructor:
+
+```csharp
+public SystemProfile()
+{
+    AutoSaveDelay = TimeSpan.FromMilliseconds(500);
+}
+```
+
+`Current.LastSaveException` exposes the most recent background save failure and is cleared after a successful save. Explicit `SaveProfile()` calls remain synchronous and surface write failures directly.
 
 ### Changing the Storage Format
 
@@ -166,7 +183,7 @@ partial class SystemProfile : XFEProfile
 
 ### Storing Collections with `ProfileList` and `ProfileDictionary`
 
-`ProfileList<T>` and `ProfileDictionary<TKey, TValue>` automatically trigger a save whenever the collection is modified (add, remove, clear, etc.):
+`ProfileList<T>` and `ProfileDictionary<TKey, TValue>` request a coalesced automatic save whenever the collection is modified (add, remove, clear, index assignment, etc.). Their public operations and enumeration snapshots are safe to use concurrently:
 
 ```csharp
 [AutoLoadProfile]
@@ -338,7 +355,7 @@ For every `partial` class that inherits `XFEProfile` and uses `[ProfileProperty]
 | `ProfilePath` | `static string` | Storage path (without extension) |
 | `ProfileExtension` | `static string` | File extension (auto-detected when empty) |
 | `LoadProfile()` | `static void` | Loads config from file |
-| `SaveProfile()` | `static void` | Saves config to file |
+| `SaveProfile()` | `static void` | Immediately saves config to file and waits for completion |
 | `DeleteProfile()` | `static void` | Deletes the config file |
 | `ExportProfile()` | `static string` | Exports config as a string |
 | `ImportProfile(string)` | `static void` | Imports config from a string |
@@ -355,6 +372,8 @@ For every `partial` class that inherits `XFEProfile` and uses `[ProfileProperty]
 | `LoadOperation` | `ProfileLoadOperation` | Custom load delegate |
 | `SaveOperation` | `ProfileSaveOperation` | Custom save delegate |
 | `ProfilesDefaultPath` | `static string` | Default root directory for all profile files |
+| `AutoSaveDelay` | `TimeSpan` | Coalescing window for automatic saves (100 ms by default) |
+| `LastSaveException` | `Exception?` | Most recent background save failure |
 
 ---
 
