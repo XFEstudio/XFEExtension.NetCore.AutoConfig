@@ -48,10 +48,27 @@ class Program
 ```
 
 > **说明：** `[AutoLoadProfile]` 特性会让框架在静态构造函数中自动调用 `LoadProfile()`，程序启动时无需手动加载。
+>
+> 自动保存默认会在 100ms 窗口内合并。同一批属性赋值只会完整写入一次文件，不再每次赋值都写入；需要立即落盘时可显式调用 `SaveProfile()`。
 
 ---
 
 ## 详细用法
+
+### 自动保存性能与并发访问
+
+生成属性、`ProfileList<T>` 和 `ProfileDictionary<TKey, TValue>` 均支持并发访问。每个配置实例只有一个写入器，自动保存请求会按照 `AutoSaveDelay` 合并；写入时先生成同目录临时文件，再原子替换目标文件，避免其他线程读取到写了一半的配置。
+
+可以在配置类构造函数中调整合并窗口：
+
+```csharp
+public SystemProfile()
+{
+    AutoSaveDelay = TimeSpan.FromMilliseconds(500);
+}
+```
+
+`Current.LastSaveException` 可用于检查最近一次后台保存异常，成功保存后会自动清空。显式调用 `SaveProfile()` 仍是同步立即保存，写入异常会直接抛给调用方。
 
 ### 修改存储格式
 
@@ -159,7 +176,7 @@ partial class SystemProfile : XFEProfile
 
 ### 使用 `ProfileList` 和 `ProfileDictionary` 存储集合
 
-`ProfileList<T>` 和 `ProfileDictionary<TKey, TValue>` 在集合发生变更（添加、删除等操作）时会自动触发保存：
+`ProfileList<T>` 和 `ProfileDictionary<TKey, TValue>` 在集合发生变更（添加、删除、清空、索引赋值等操作）时会请求合并自动保存；其公开操作和快照枚举均可安全地并发使用：
 
 ```csharp
 [AutoLoadProfile]
@@ -331,7 +348,7 @@ SystemProfile.ImportProfile(exported);               // 从字符串导入配置
 | `ProfilePath` | `static string` | 配置文件路径（不含扩展名） |
 | `ProfileExtension` | `static string` | 配置文件扩展名（空则自动推断） |
 | `LoadProfile()` | `static void` | 从文件加载配置 |
-| `SaveProfile()` | `static void` | 将配置保存到文件 |
+| `SaveProfile()` | `static void` | 立即保存配置并等待写入完成 |
 | `DeleteProfile()` | `static void` | 删除配置文件 |
 | `ExportProfile()` | `static string` | 导出配置为字符串 |
 | `ImportProfile(string)` | `static void` | 从字符串导入配置 |
@@ -348,6 +365,8 @@ SystemProfile.ImportProfile(exported);               // 从字符串导入配置
 | `LoadOperation` | `ProfileLoadOperation` | 自定义加载委托 |
 | `SaveOperation` | `ProfileSaveOperation` | 自定义保存委托 |
 | `ProfilesDefaultPath` | `static string` | 所有配置文件的默认根目录 |
+| `AutoSaveDelay` | `TimeSpan` | 自动保存合并窗口（默认 100ms） |
+| `LastSaveException` | `Exception?` | 最近一次后台保存异常 |
 
 ---
 
