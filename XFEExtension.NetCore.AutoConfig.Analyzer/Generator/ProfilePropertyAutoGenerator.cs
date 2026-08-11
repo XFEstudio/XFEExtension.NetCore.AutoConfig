@@ -148,10 +148,10 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
 ///				○ <seealso langword=""{fieldName}""/> = <seealso langword=""value""/>;<br/>";
                         #endregion
                     }
-                    setExpressionStatements.Add(SyntaxFactory.ExpressionStatement(SyntaxFactory.ParseExpression($"{className}.SaveProfile()")));
+                    setExpressionStatements.Add(SyntaxFactory.ExpressionStatement(SyntaxFactory.ParseExpression("Current.InstanceRequestSaveProfile()")));
                     #region Set方法中的保存方法的注释
                     triviaText += $@"
-///				○ <seealso cref=""{className}.SaveProfile()""/>";
+///				○ 请求合并自动保存";
                     #endregion
                     #region Trivia尾
                     triviaText += @"
@@ -166,9 +166,21 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
                             SyntaxFactory.List(
                             [
                                 SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                                    .WithBody(SyntaxFactory.Block(getExpressionStatements)),
+                                    .WithBody(SyntaxFactory.Block(
+                                        SyntaxFactory.LockStatement(
+                                            SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                            SyntaxFactory.Block(
+                                                SyntaxFactory.LockStatement(
+                                                    SyntaxFactory.ParseExpression("Current.ProfileSyncRoot"),
+                                                    SyntaxFactory.Block(getExpressionStatements)))))),
                                 SyntaxFactory.AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                                    .WithBody(SyntaxFactory.Block(setExpressionStatements))
+                                    .WithBody(SyntaxFactory.Block(
+                                        SyntaxFactory.LockStatement(
+                                            SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                            SyntaxFactory.Block(
+                                                SyntaxFactory.LockStatement(
+                                                    SyntaxFactory.ParseExpression("Current.ProfileSyncRoot"),
+                                                    SyntaxFactory.Block(setExpressionStatements))))))
                             ])))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia(triviaText));
                     var getMethod = SyntaxFactory.MethodDeclaration(SyntaxFactory.ParseTypeName("void"), getMethodName)
@@ -195,11 +207,17 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
                             SyntaxFactory.List(
                             [
                                 SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                                    .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"{fieldName}")))
-                                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)),
+                                    .WithBody(SyntaxFactory.Block(
+                                        SyntaxFactory.LockStatement(
+                                            SyntaxFactory.ParseExpression("ProfileSyncRoot"),
+                                            SyntaxFactory.Block(
+                                                SyntaxFactory.ReturnStatement(SyntaxFactory.ParseExpression(fieldName)))))),
                                 SyntaxFactory.AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                                    .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"{fieldName} = value")))
-                                    .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                                    .WithBody(SyntaxFactory.Block(
+                                        SyntaxFactory.LockStatement(
+                                            SyntaxFactory.ParseExpression("ProfileSyncRoot"),
+                                            SyntaxFactory.Block(
+                                                SyntaxFactory.ExpressionStatement(SyntaxFactory.ParseExpression($"{fieldName} = value"))))))
                             ])))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <inheritdoc cref=""{fieldName}""/>
 /// <remarks>
@@ -304,15 +322,23 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
         {
             memberDeclarationSyntaxes.Add(staticConstructorSyntax);
         }
+        memberDeclarationSyntaxes.Add(SyntaxFactory.ParseMemberDeclaration("private static readonly object __profileInstanceSyncRoot = new();"));
+        memberDeclarationSyntaxes.Add(SyntaxFactory.ParseMemberDeclaration($"private static {className} __current = null;"));
         memberDeclarationSyntaxes.Add(SyntaxFactory.PropertyDeclaration(SyntaxFactory.ParseTypeName(className), "Current")
             .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword), SyntaxFactory.Token(SyntaxKind.StaticKeyword)))
             .AddAttributeLists(SyntaxFactory.AttributeList(SyntaxFactory.SingletonSeparatedList(SyntaxFactory.Attribute(SyntaxFactory.ParseName("global::XFEExtension.NetCore.AutoConfig.ProfileInstanceAttribute")))))
             .WithAccessorList(SyntaxFactory.AccessorList(SyntaxFactory.List(
                 [
                     SyntaxFactory.AccessorDeclaration(SyntaxKind.GetAccessorDeclaration)
-                                 .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken)),
+                                 .WithBody(SyntaxFactory.Block(
+                                     SyntaxFactory.LockStatement(
+                                         SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                         SyntaxFactory.Block(SyntaxFactory.ParseStatement("return __current;"))))),
                     SyntaxFactory.AccessorDeclaration(SyntaxKind.SetAccessorDeclaration)
-                                 .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                                 .WithBody(SyntaxFactory.Block(
+                                     SyntaxFactory.LockStatement(
+                                         SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                         SyntaxFactory.Block(SyntaxFactory.ParseStatement("__current = value;")))))
                 ])))
             .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <summary>
 /// 该配置文件的实例<br/><br/>
@@ -353,8 +379,10 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
 ")));
         memberDeclarationSyntaxes.Add(SyntaxFactory.MethodDeclaration(SyntaxFactory.ParseTypeName("void"), "LoadProfile")
                         .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword), SyntaxFactory.Token(SyntaxKind.StaticKeyword)))
-                        .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"Current = Current.InstanceLoadProfile() as {className}")))
-                        .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                        .WithBody(SyntaxFactory.Block(
+                            SyntaxFactory.LockStatement(
+                                SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                SyntaxFactory.Block(SyntaxFactory.ParseStatement($"Current = Current.InstanceLoadProfile() as {className};")))))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <summary>
 /// 配置文件加载方法<br/><br/>
 /// <seealso cref=""{className}.LoadProfile""/> 是根据 <seealso cref=""{className}""/> 生成的加载配置文件的静态方法
@@ -362,8 +390,10 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
 ")));
         memberDeclarationSyntaxes.Add(SyntaxFactory.MethodDeclaration(SyntaxFactory.ParseTypeName("void"), "SaveProfile")
                         .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword), SyntaxFactory.Token(SyntaxKind.StaticKeyword)))
-                        .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"Current.InstanceSaveProfile()")))
-                        .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                        .WithBody(SyntaxFactory.Block(
+                            SyntaxFactory.LockStatement(
+                                SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                SyntaxFactory.Block(SyntaxFactory.ParseStatement("Current.InstanceSaveProfile();")))))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <summary>
 /// 配置文件保存方法<br/><br/>
 /// <seealso cref=""{className}.SaveProfile""/> 是根据 <seealso cref=""{className}""/> 生成的保存配置文件的静态方法
@@ -371,8 +401,10 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
 ")));
         memberDeclarationSyntaxes.Add(SyntaxFactory.MethodDeclaration(SyntaxFactory.ParseTypeName("void"), "DeleteProfile")
                         .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword), SyntaxFactory.Token(SyntaxKind.StaticKeyword)))
-                        .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"Current.InstanceDeleteProfile()")))
-                        .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                        .WithBody(SyntaxFactory.Block(
+                            SyntaxFactory.LockStatement(
+                                SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                SyntaxFactory.Block(SyntaxFactory.ParseStatement("Current.InstanceDeleteProfile();")))))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <summary>
 /// 配置文件删除方法<br/><br/>
 /// <seealso cref=""{className}.DeleteProfile""/> 是根据 <seealso cref=""{className}""/> 生成的删除配置文件的静态方法
@@ -380,8 +412,10 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
 ")));
         memberDeclarationSyntaxes.Add(SyntaxFactory.MethodDeclaration(SyntaxFactory.ParseTypeName("string"), "ExportProfile")
                         .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword), SyntaxFactory.Token(SyntaxKind.StaticKeyword)))
-                        .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"Current.InstanceExportProfile()")))
-                        .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                        .WithBody(SyntaxFactory.Block(
+                            SyntaxFactory.LockStatement(
+                                SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                SyntaxFactory.Block(SyntaxFactory.ParseStatement("return Current.InstanceExportProfile();")))))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <summary>
 /// 配置文件导出方法<br/><br/>
 /// <seealso cref=""{className}.ExportProfile""/> 是根据 <seealso cref=""{className}""/> 生成的导出配置文件的静态方法
@@ -391,8 +425,10 @@ public class ProfilePropertyAutoGenerator : IIncrementalGenerator
         memberDeclarationSyntaxes.Add(SyntaxFactory.MethodDeclaration(SyntaxFactory.ParseTypeName("void"), "ImportProfile")
                         .WithModifiers(SyntaxFactory.TokenList(SyntaxFactory.Token(SyntaxKind.PublicKeyword), SyntaxFactory.Token(SyntaxKind.StaticKeyword)))
                         .AddParameterListParameters(SyntaxFactory.Parameter(SyntaxFactory.Identifier("profileString")).WithType(SyntaxFactory.ParseTypeName("string")))
-                        .WithExpressionBody(SyntaxFactory.ArrowExpressionClause(SyntaxFactory.ParseExpression($"Current = Current.InstanceImportProfile(profileString) as {className}")))
-                        .WithSemicolonToken(SyntaxFactory.Token(SyntaxKind.SemicolonToken))
+                        .WithBody(SyntaxFactory.Block(
+                            SyntaxFactory.LockStatement(
+                                SyntaxFactory.ParseExpression("__profileInstanceSyncRoot"),
+                                SyntaxFactory.Block(SyntaxFactory.ParseStatement($"Current = Current.InstanceImportProfile(profileString) as {className};")))))
                         .WithLeadingTrivia(SyntaxFactory.ParseLeadingTrivia($@"/// <summary>
 /// 配置文件导入方法<br/><br/>
 /// <seealso cref=""{className}.ImportProfile""/> 是根据 <seealso cref=""{className}""/> 生成的导入配置文件的静态方法
